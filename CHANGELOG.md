@@ -6,6 +6,45 @@ The `v1.x` and `v2.x` majors were premature — milestones in the author's head,
 
 ---
 
+## [3.2.8] — 2026-07-15
+
+### Added
+
+- `Hermes: Select Edit Approval Mode` exposes Hermes ACP's Default, Accept Edits, and Don't Ask modes. The selected machine-scoped mode is applied to active sessions and reapplied after session creation or resume.
+
+### Fixed
+
+- Autonomous continuations can use the workspace-scoped Accept Edits mode instead of silently waiting 60 seconds for an unattended one-shot prompt and then reporting an ACP edit-approval denial. The secure Default mode remains the default, workspace settings cannot weaken it, and sensitive paths still require approval.
+
+## [3.2.7] — 2026-07-14
+
+### Fixed
+
+- ACP permission approvals now return the protocol-required nested outcome object, so approved file edits are no longer interpreted as denials by Hermes with `agent-client-protocol` 0.9.0.
+- ACP restarts now isolate child-process generations, so a stopped process's delayed exit or permission reply cannot detach, reject, or write into its replacement.
+- Command Palette profile changes now restart a running ACP client immediately, keeping the displayed profile aligned with the process that is actually running.
+- Switching sessions now restores the target session's background-process indicator after clearing the previous view.
+
+## [3.2.5] — 2026-07-12
+
+### Added
+
+- Permanent `Hermes: Restart Agent` Command Palette action for safely restarting the ACP subprocess without changing profiles.
+
+## [3.2.4] — 2026-07-12
+
+### Added
+
+- Persistent per-session background-work indicator driven by terminal/process lifecycle results and structured Hermes ACP completion metadata.
+
+## [3.2.3] — 2026-07-11
+
+### Fixed
+
+- Background process completions delivered by Hermes after a prompt ends now appear immediately as standalone messages and persist in session history.
+- Background updates are isolated to the active ACP session and no longer contaminate the next foreground response.
+- Session-load history replay remains correctly routed and is not misclassified as a background notification.
+
 ## [3.0.0] — 2026-04-06
 
 Release candidate. Ships the full v3.0.0 architecture plus a major slash-command surface expansion, session-persistence and context-loading fixes, and a redesigned composer layout — all validated against live Hermes usage.

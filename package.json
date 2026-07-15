@@ -2,7 +2,7 @@
   "name": "hermes-ai-agent",
   "displayName": "Hermes AI Agent",
   "description": "VS Code sidebar for the Hermes AI agent. Streams chat, runs tools, manages sessions. Multi-model (Claude, Codex). Communicates over ACP.",
-  "version": "3.0.0",
+  "version": "3.2.8",
   "publisher": "joaompfp",
   "author": "joao",
   "license": "MIT",
@@ -61,6 +61,18 @@
       {
         "command": "hermes.newSession",
         "title": "Hermes: New Session"
+      },
+      {
+        "command": "hermes.selectProfile",
+        "title": "Hermes: Select Profile"
+      },
+      {
+        "command": "hermes.selectEditApprovalMode",
+        "title": "Hermes: Select Edit Approval Mode"
+      },
+      {
+        "command": "hermes.restartAgent",
+        "title": "Hermes: Restart Agent"
       }
     ],
     "viewsContainers": {
@@ -90,6 +102,28 @@
           "scope": "machine-overridable",
           "description": "Trusted absolute path to the Hermes binary."
         },
+        "hermes.profile": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "description": "Optional Hermes profile to use for ACP sessions. Empty uses Hermes's current/default profile."
+        },
+        "hermes.editApprovalMode": {
+          "type": "string",
+          "enum": [
+            "default",
+            "accept_edits",
+            "dont_ask"
+          ],
+          "enumDescriptions": [
+            "Ask before every file edit.",
+            "Automatically allow workspace and temporary-file edits, while still asking for sensitive paths.",
+            "Automatically allow file edits for the session except sensitive paths."
+          ],
+          "default": "default",
+          "scope": "machine-overridable",
+          "description": "ACP file-edit approval mode. Change it with Hermes: Select Edit Approval Mode."
+        },
         "hermes.debugLogs": {
           "type": "boolean",
           "default": false,
@@ -101,8 +135,11 @@
   "scripts": {
     "vscode:prepublish": "npm run build",
     "build": "webpack --mode production",
+    "test": "npm run test:profile && npm run test:background",
     "dev": "webpack --mode development --watch",
-    "package": "vsce package --no-dependencies"
+    "package": "vsce package --no-dependencies",
+    "test:profile": "tsc --module commonjs --target ES2020 --types node --skipLibCheck --esModuleInterop --strict --outDir out-test tests/acpLaunchArgs.test.ts tests/profileUi.test.ts src/acpLaunchArgs.ts src/profileUi.ts && node out-test/tests/acpLaunchArgs.test.js && node out-test/tests/profileUi.test.js",
+    "test:background": "tsx --test src/test/**/*.test.ts"
   },
   "devDependencies": {
     "@types/dompurify": "^3.0.5",
@@ -112,7 +149,8 @@
     "ts-loader": "^9.5.0",
     "typescript": "^5.3.0",
     "webpack": "^5.89.0",
-    "webpack-cli": "^5.1.4"
+    "webpack-cli": "^5.1.4",
+    "tsx": "^4.20.6"
   },
   "dependencies": {
     "dompurify": "^3.3.3",

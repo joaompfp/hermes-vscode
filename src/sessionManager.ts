@@ -25,11 +25,12 @@
  */
 
 import { AcpClient } from './acpClient';
+import { EditApprovalModeId, normalizeEditApprovalMode } from './editApprovalMode';
 import type { SessionUpdateEvent, SessionUpdateHandler } from './types';
 import {
   extractTextContent, deduplicateChunk,
   parseToolCall, parseToolCallUpdate,
-  parseUsageUpdate, parseSessionInfoUpdate,
+  parseUsageUpdate, parseSessionInfoUpdate, parseBackgroundProcessMeta,
 } from './protocol';
 
 export type PermissionRequestHandler = (method: string, params: unknown) => Promise<unknown>;
@@ -51,11 +52,22 @@ export class SessionManager {
   /** Set by cancel() to gate out stale session/update notifications from Hermes. */
   private cancelled = false;
 
+  /** True only while a session/prompt request is in flight. */
+  private promptActive = false;
+
+  /** True while session/load is synchronously replaying persisted history. */
+  private replayActive = false;
+
+  /** Preferred ACP edit mode, reapplied whenever a session is created or loaded. */
+  private editApprovalMode: EditApprovalModeId;
+
   constructor(
     private readonly client: AcpClient,
     private readonly log: (line: string) => void = () => {},
     private readonly permissionRequestHandler?: PermissionRequestHandler,
+    initialEditApprovalMode: EditApprovalModeId = 'default',
   ) {
+    this.editApprovalMode = normalizeEditApprovalMode(initialEditApprovalMode);
     client.onNotification((method, params) => {
       if (method === 'session/update') {
         this.handleUpdate(params as Record<string, unknown>);
@@ -88,6 +100,33 @@ export class SessionManager {
     return this.sessionId;
   }
 
+  getEditApprovalMode(): EditApprovalModeId {
+    return this.editApprovalMode;
+  }
+
+  async setEditApprovalMode(mode: EditApprovalModeId, cwd: string): Promise<void> {
+    const previousMode = this.editApprovalMode;
+    this.editApprovalMode = normalizeEditApprovalMode(mode);
+    try {
+      if (!this.sessionId) {
+        await this.ensureSession(cwd);
+        return;
+      }
+      await this.applyEditApprovalMode(this.sessionId);
+    } catch (err) {
+      this.editApprovalMode = previousMode;
+      throw err;
+    }
+  }
+
+  private async applyEditApprovalMode(sessionId: string): Promise<void> {
+    await this.client.call('session/set_mode', {
+      sessionId,
+      modeId: this.editApprovalMode,
+    });
+    this.log(`[session] edit approval mode ${this.editApprovalMode}`);
+  }
+
   async ensureSession(cwd: string): Promise<string> {
     if (this.sessionId) {
       this.log(`[session] reusing ${this.sessionId}`);
@@ -101,8 +140,14 @@ export class SessionManager {
     if (this.storedSessionId) {
       const storedId = this.storedSessionId;
       this.storedSessionId = null;
+      let loaded = false;
       try {
         this.log(`[session] attempting session/load ${storedId}`);
+        // ACP requires history replay notifications before session/load returns.
+        // Route those updates to the pending stored session, but keep them out
+        // of the post-prompt background-notification path.
+        this.sessionId = storedId;
+        this.replayActive = true;
         const result = await this.client.call('session/load', {
           sessionId: storedId,
           cwd,
@@ -110,13 +155,21 @@ export class SessionManager {
         });
         // Adapter returns null when session not found — load_session() → None
         if (result !== null && result !== undefined) {
-          this.sessionId = storedId;
+          loaded = true;
           this.log(`[session] resumed ${storedId}`);
-          return this.sessionId;
+        } else {
+          this.sessionId = null;
+          this.log(`[session] stored session ${storedId} not found on adapter, creating new`);
         }
-        this.log(`[session] stored session ${storedId} not found on adapter, creating new`);
       } catch (err) {
+        this.sessionId = null;
         this.log(`[session] session/load failed (${err}), creating new`);
+      } finally {
+        this.replayActive = false;
+      }
+      if (loaded) {
+        await this.applyEditApprovalMode(storedId);
+        return storedId;
       }
       // Fall through to session/new
     }
@@ -130,6 +183,7 @@ export class SessionManager {
 
     this.sessionId = result.sessionId;
     this.log(`[session] created ${this.sessionId}`);
+    await this.applyEditApprovalMode(this.sessionId);
 
     // Emit initial model from session/new response
     const model = result.models?.currentModelId;
@@ -149,23 +203,28 @@ export class SessionManager {
     // Wrap the call in a cancellable promise so cancel() can unblock us immediately
     // without having to wait for Hermes to finish processing session/cancel.
     let promptResponse: Record<string, unknown> = {};
-    await new Promise<void>((resolve, reject) => {
-      this.promptReject = reject;
+    this.promptActive = true;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        this.promptReject = reject;
 
-      this.client
-        .call('session/prompt', {
-          sessionId,
-          prompt: [{ type: 'text', text }],
-        })
-        .then((result) => {
-          promptResponse = (result as Record<string, unknown>) ?? {};
-          resolve();
-        })
-        .catch(reject)
-        .finally(() => {
-          this.promptReject = null;
-        });
-    });
+        this.client
+          .call('session/prompt', {
+            sessionId,
+            prompt: [{ type: 'text', text }],
+          })
+          .then((result) => {
+            promptResponse = (result as Record<string, unknown>) ?? {};
+            resolve();
+          })
+          .catch(reject)
+          .finally(() => {
+            this.promptReject = null;
+          });
+      });
+    } finally {
+      this.promptActive = false;
+    }
 
     // Extract current context usage from PromptResponse.
     // usage.inputTokens = last_prompt_tokens (total sent to API including cached).
@@ -211,7 +270,15 @@ export class SessionManager {
 
     const session_id = params.sessionId as string;
     const update = params.update as Record<string, unknown> | undefined;
-    if (!update) return;
+    if (!session_id || !update) return;
+    if (session_id !== this.sessionId) {
+      const meta = update['_meta'] as Record<string, unknown> | undefined;
+      const hermesMeta = meta?.hermes as Record<string, unknown> | undefined;
+      if (hermesMeta?.backgroundNotification !== true) {
+        this.log(`[session] ignored update for inactive session ${session_id}`);
+        return;
+      }
+    }
 
     const kind = update.sessionUpdate as string;
     const event: SessionUpdateEvent = { session_id };
@@ -221,6 +288,16 @@ export class SessionManager {
         if (this.cancelled) return;
         const text = extractTextContent(update);
         if (text === null) return;
+        const meta = update['_meta'] as Record<string, unknown> | undefined;
+        const hermesMeta = meta?.hermes as Record<string, unknown> | undefined;
+        const isBackground = hermesMeta?.backgroundNotification === true
+          || (!this.promptActive && !this.replayActive);
+        event.background = isBackground;
+        event.backgroundProcess = parseBackgroundProcessMeta(update);
+        if (isBackground) {
+          event.text = text;
+          break;
+        }
         const result = deduplicateChunk(text, this.accumulated);
         if (result.action === 'drop') {
           if (this.accumulated.endsWith(text)) {
@@ -263,6 +340,7 @@ export class SessionManager {
         event.toolCallId = parsed.toolCallId;
         event.toolStatus = parsed.status;
         event.toolTitle = ''; // signal: update, not new call
+        if (parsed.backgroundProcess) event.backgroundProcess = parsed.backgroundProcess;
         if (parsed.todoState) {
           event.todoState = parsed.todoState;
           this.log(`[session] todo update: ${parsed.todoState.todos.length} items`);

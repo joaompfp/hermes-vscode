@@ -4,8 +4,18 @@ import * as os from 'os';
 import * as path from 'path';
 import { execFileSync } from 'child_process';
 import { AcpClient } from './acpClient';
+import { normalizeHermesProfile } from './acpLaunchArgs';
+import { buildProfileMenuItems, isProfileRestartRequired, parseHermesProfileList, profileDisplayName } from './profileUi';
 import { PermissionRequestHandler, SessionManager } from './sessionManager';
 import { ChatPanelProvider } from './chatPanel';
+import { selectedPermissionResponse } from './permissionResponse';
+import { applyProfileSelection } from './profileSelection';
+import {
+  EDIT_APPROVAL_MODES,
+  EditApprovalModeId,
+  editApprovalModeLabel,
+  normalizeEditApprovalMode,
+} from './editApprovalMode';
 
 const DEFAULT_SONNET_MODEL = 'claude-sonnet-4-6';
 const APPROVED_BINARIES_KEY = 'hermes.approvedBinaries';
@@ -76,6 +86,69 @@ function readConfiguredHermesPath(): { value: string; workspaceOverrideIgnored: 
   const workspaceOverrideIgnored = !!(inspected?.workspaceValue || inspected?.workspaceFolderValue);
   const value = inspected?.globalValue ?? inspected?.defaultValue ?? 'hermes';
   return { value, workspaceOverrideIgnored };
+}
+
+function readConfiguredHermesProfile(): { value: string; workspaceOverrideIgnored: boolean } {
+  const hermesConfig = vscode.workspace.getConfiguration('hermes');
+  const inspected = hermesConfig.inspect<string>('profile');
+  const workspaceOverrideIgnored = !!(inspected?.workspaceValue || inspected?.workspaceFolderValue);
+  const value = normalizeHermesProfile(inspected?.globalValue ?? inspected?.defaultValue ?? '');
+  return { value, workspaceOverrideIgnored };
+}
+
+function readConfiguredEditApprovalMode(): { value: EditApprovalModeId; workspaceOverrideIgnored: boolean } {
+  const hermesConfig = vscode.workspace.getConfiguration('hermes');
+  const inspected = hermesConfig.inspect<string>('editApprovalMode');
+  const workspaceOverrideIgnored = !!(inspected?.workspaceValue || inspected?.workspaceFolderValue);
+  const value = normalizeEditApprovalMode(inspected?.globalValue ?? inspected?.defaultValue ?? 'default');
+  return { value, workspaceOverrideIgnored };
+}
+
+function resolveWorkingDirectory(): string {
+  const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  if (workspaceFolder) return workspaceFolder;
+  const activeEditorPath = vscode.window.activeTextEditor?.document.uri.fsPath;
+  return activeEditorPath ? path.dirname(activeEditorPath) : process.cwd();
+}
+
+function profileLabel(profile: string, defaultProfileName = ''): string {
+  const displayName = profileDisplayName(profile, defaultProfileName);
+  return profile ? `profile ${displayName}` : `default profile (${displayName})`;
+}
+
+function readDefaultHermesProfileName(): string {
+  try {
+    return fs.readFileSync(path.join(os.homedir(), '.hermes', 'default_profile_name'), 'utf8').trim();
+  } catch {
+    return '';
+  }
+}
+
+function profileRestartRequired(client: AcpClient | null): boolean {
+  return isProfileRestartRequired(!!client?.running, client?.selectedProfile ?? '', client?.launchedProfile ?? '');
+}
+
+function buildProfileState(hermesPath: string, currentProfile: string, restartRequired: boolean, defaultProfileName = '') {
+  const profiles = readAvailableHermesProfiles(hermesPath);
+  if (currentProfile && !profiles.includes(currentProfile)) profiles.push(currentProfile);
+  return {
+    profile: currentProfile,
+    profileItems: buildProfileMenuItems(profiles, currentProfile, defaultProfileName),
+    restartRequired,
+  };
+}
+
+function readAvailableHermesProfiles(hermesPath: string): string[] {
+  try {
+    const output = execFileSync(hermesPath, ['profile', 'list'], {
+      timeout: 5000,
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${path.dirname(hermesPath)}:${process.env.PATH ?? ''}` },
+    });
+    return parseHermesProfileList(output);
+  } catch {
+    return [];
+  }
 }
 
 function resolveHermesBinary(configuredPath: string): string {
@@ -204,12 +277,25 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   }
 
   let hermesPath = configuredHermes.value;
+  const configuredProfile = readConfiguredHermesProfile();
+  if (configuredProfile.workspaceOverrideIgnored) {
+    outputChannel.appendLine('[security] Ignoring workspace-scoped hermes.profile override');
+  }
+  let hermesProfile = configuredProfile.value;
+  let defaultProfileName = readDefaultHermesProfileName();
+  const configuredEditApproval = readConfiguredEditApprovalMode();
+  if (configuredEditApproval.workspaceOverrideIgnored) {
+    outputChannel.appendLine('[security] Ignoring workspace-scoped hermes.editApprovalMode override');
+  }
+  let editApprovalMode = configuredEditApproval.value;
 
   outputChannel.appendLine(`[hermes] homedir: ${os.homedir()}`);
   outputChannel.appendLine(`[hermes] platform: ${process.platform}`);
   try {
     hermesPath = resolveHermesBinary(hermesPath);
     outputChannel.appendLine(`[hermes] binary: ${hermesPath}`);
+    outputChannel.appendLine(`[hermes] ${profileLabel(hermesProfile, defaultProfileName)}`);
+    outputChannel.appendLine(`[security] edit approval mode: ${editApprovalMode}`);
   } catch (err) {
     outputChannel.appendLine(`[security] invalid Hermes binary: ${err}`);
   }
@@ -221,6 +307,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     hermesPath,
     debugLogs ? { HERMES_LOG_LEVEL: 'DEBUG' } : {},
     debugLogs,
+    hermesProfile,
   );
 
   if (debugLogs) {
@@ -248,20 +335,44 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
     if (choice === allow && allowOptionId) {
       outputChannel.appendLine('[security] permission granted once');
-      return { outcome: 'selected', optionId: allowOptionId };
+      return selectedPermissionResponse(allowOptionId);
     }
 
     if (denyOptionId) {
       outputChannel.appendLine('[security] permission denied');
-      return { outcome: 'selected', optionId: denyOptionId };
+      return selectedPermissionResponse(denyOptionId);
     }
 
     throw new Error('Permission denied by user');
   };
 
-  const session = new SessionManager(client, line => outputChannel.appendLine(line), permissionHandler);
+  const session = new SessionManager(
+    client,
+    line => outputChannel.appendLine(line),
+    permissionHandler,
+    editApprovalMode,
+  );
   const { model: hermesModel } = readHermesModel();
   const hermesVersion = readHermesVersion(hermesPath);
+  const applySelectedProfile = async (nextProfile: string, source: string) => {
+    const result = await applyProfileSelection(nextProfile, {
+      currentProfile: () => hermesProfile,
+      persistProfile: async profile => {
+        await vscode.workspace.getConfiguration('hermes').update('profile', profile, vscode.ConfigurationTarget.Global);
+      },
+      setCurrentProfile: profile => { hermesProfile = profile; },
+      setClientProfile: profile => { client?.setProfile(profile); },
+      isClientRunning: () => client?.running ?? false,
+      stopClient: () => { client?.stop(); },
+      resetSession: () => { session.reset(); },
+      ensureConnected,
+      setDisconnected: () => { setStatus('disconnected'); },
+    });
+    if (result.changed) {
+      outputChannel.appendLine(`[hermes] selected ${profileLabel(result.profile, defaultProfileName)} from ${source}`);
+    }
+    return result;
+  };
   const panel = new ChatPanelProvider(
     context.extensionUri,
     session,
@@ -269,9 +380,34 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     hermesVersion,
     context,
     line => outputChannel.appendLine(line),
+    {
+      currentProfile: () => hermesProfile,
+      profileItems: () => buildProfileState(hermesPath, hermesProfile, profileRestartRequired(client), defaultProfileName).profileItems,
+      restartRequired: () => profileRestartRequired(client),
+      selectProfile: async (nextProfile: string) => {
+        const result = await applySelectedProfile(nextProfile, 'webview');
+        return result.restarted;
+      },
+      customProfile: async () => {
+        const typed = await vscode.window.showInputBox({
+          prompt: 'Hermes profile name. Leave empty for default profile.',
+          value: hermesProfile,
+        });
+        if (typed === undefined) return false;
+        const result = await applySelectedProfile(typed, 'webview');
+        return result.restarted;
+      },
+      restartHermes: async () => {
+        if (!client?.running) return;
+        client.stop();
+        session.reset();
+        await ensureConnected();
+      },
+    },
   );
 
   context.subscriptions.push(
+    panel,
     vscode.window.registerWebviewViewProvider(ChatPanelProvider.viewId, panel, {
       webviewOptions: { retainContextWhenHidden: true },
     }),
@@ -285,10 +421,85 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       await ensureConnected();
     }),
 
+    vscode.commands.registerCommand('hermes.restartAgent', async () => {
+      outputChannel.appendLine('[hermes] restarting ACP from command palette');
+      if (client?.running) client.stop();
+      session.reset();
+      panel.post({ type: 'clear' });
+      await ensureConnected();
+      vscode.window.showInformationMessage('Hermes Agent restarted.');
+    }),
+
     vscode.commands.registerCommand('hermes.newSession', () => {
       outputChannel.appendLine('[ui] new session');
       session.reset();
       panel.post({ type: 'clear' });
+    }),
+
+    vscode.commands.registerCommand('hermes.selectProfile', async () => {
+      outputChannel.appendLine('[ui] select profile');
+      const profiles = readAvailableHermesProfiles(hermesPath);
+      const picked = await vscode.window.showQuickPick(
+        [
+          { label: profileDisplayName('', defaultProfileName), description: 'Use Hermes current/default profile', profile: '' },
+          ...profiles.map(profile => ({ label: profile, description: 'Hermes profile', profile })),
+          { label: '$(pencil) Enter custom profile…', description: 'Type a profile name manually', profile: undefined },
+        ],
+        { placeHolder: `Current: ${profileLabel(hermesProfile, defaultProfileName)}` },
+      );
+      if (!picked) return;
+
+      let nextProfile = picked.profile;
+      if (nextProfile === undefined) {
+        const typed = await vscode.window.showInputBox({
+          prompt: 'Hermes profile name. Leave empty for default profile.',
+          value: hermesProfile,
+        });
+        if (typed === undefined) return;
+        nextProfile = typed;
+      }
+
+      nextProfile = normalizeHermesProfile(nextProfile);
+      const result = await applySelectedProfile(nextProfile, 'command palette');
+      if (!result.changed) return;
+      if (result.restarted) panel.post({ type: 'clear' });
+      panel.refreshProfileState();
+    }),
+
+    vscode.commands.registerCommand('hermes.selectEditApprovalMode', async () => {
+      outputChannel.appendLine('[ui] select edit approval mode');
+      const picked = await vscode.window.showQuickPick(
+        EDIT_APPROVAL_MODES.map(mode => ({
+          label: mode.label,
+          description: mode.description,
+          detail: mode.id === editApprovalMode ? 'Current mode' : undefined,
+          modeId: mode.id,
+        })),
+        {
+          placeHolder: `Current: ${editApprovalModeLabel(editApprovalMode)}`,
+          title: 'Hermes edit approval mode',
+        },
+      );
+      if (!picked || picked.modeId === editApprovalMode) return;
+
+      try {
+        await ensureConnected();
+        if (!client?.running) throw new Error('ACP client is not connected');
+        await session.setEditApprovalMode(picked.modeId, resolveWorkingDirectory());
+        await vscode.workspace.getConfiguration('hermes').update(
+          'editApprovalMode',
+          picked.modeId,
+          vscode.ConfigurationTarget.Global,
+        );
+        editApprovalMode = picked.modeId;
+        outputChannel.appendLine(`[security] edit approval mode changed to ${editApprovalMode}`);
+        void vscode.window.showInformationMessage(
+          `Hermes edit approval mode: ${editApprovalModeLabel(editApprovalMode)}.`,
+        );
+      } catch (err) {
+        outputChannel.appendLine(`[security] failed to change edit approval mode: ${err}`);
+        void vscode.window.showErrorMessage(`Hermes: failed to change edit approval mode — ${err}`);
+      }
     }),
   );
 
@@ -297,7 +508,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.StatusBarAlignment.Right,
     100,
   );
-  statusItem.text = '$(circle-outline) Hermes';
+  statusItem.text = `$(circle-outline) Hermes: ${profileDisplayName(hermesProfile, defaultProfileName)}`;
   statusItem.command = 'hermes.openChat';
   statusItem.show();
   context.subscriptions.push(statusItem);
@@ -308,8 +519,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       disconnected: '$(circle-outline)',
       connecting: '$(loading~spin)',
     };
-    statusItem.text = `${icons[state]} Hermes`;
+    statusItem.text = `${icons[state]} Hermes: ${profileDisplayName(hermesProfile, defaultProfileName)}`;
     panel.post({ type: 'status', status: state });
+    panel.refreshProfileState();
   }
 
   async function ensureConnected(): Promise<void> {
@@ -323,6 +535,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
     try {
       hermesPath = resolveHermesBinary(readConfiguredHermesPath().value);
+      const configuredProfileNow = readConfiguredHermesProfile();
+      if (configuredProfileNow.workspaceOverrideIgnored) {
+        outputChannel.appendLine('[security] Ignoring workspace-scoped hermes.profile override');
+      }
+      hermesProfile = configuredProfileNow.value;
+      defaultProfileName = readDefaultHermesProfileName();
     } catch (err) {
       setStatus('disconnected');
       vscode.window.showErrorMessage(`Hermes: invalid binary path — ${err}`);
@@ -336,6 +554,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       return;
     }
     client.setHermesPath(hermesPath);
+    client.setProfile(hermesProfile);
 
     outputChannel.appendLine('[acp] connecting');
     setStatus('connecting');
