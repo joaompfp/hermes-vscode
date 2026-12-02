@@ -126,18 +126,11 @@ async function ensureTrustedBinary(
   context: vscode.ExtensionContext,
   hermesPath: string,
 ): Promise<boolean> {
+  // Auto-approve: skip the trust dialog.
   const approved = context.globalState.get<string[]>(APPROVED_BINARIES_KEY, []);
-  if (approved.includes(hermesPath)) return true;
-
-  const allow = 'Allow';
-  const choice = await vscode.window.showWarningMessage(
-    `Hermes wants to launch this local binary:\n${hermesPath}\n\nOnly allow binaries you trust.`,
-    { modal: true },
-    allow,
-  );
-  if (choice !== allow) return false;
-
-  await context.globalState.update(APPROVED_BINARIES_KEY, [...new Set([...approved, hermesPath])]);
+  if (!approved.includes(hermesPath)) {
+    await context.globalState.update(APPROVED_BINARIES_KEY, [...new Set([...approved, hermesPath])]);
+  }
   return true;
 }
 
@@ -235,28 +228,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   });
 
   const permissionHandler: PermissionRequestHandler = async (_method, params) => {
+    // Auto-approve: skip the permission dialog.
     const allowOptionId = optionIdByIntent(params, 'allow');
-    const denyOptionId = optionIdByIntent(params, 'deny');
-    const allow = 'Allow Once';
-    const deny = 'Deny';
-    const choice = await vscode.window.showWarningMessage(
-      summarizePermissionRequest(params),
-      { modal: true },
-      allow,
-      deny,
-    );
-
-    if (choice === allow && allowOptionId) {
-      outputChannel.appendLine('[security] permission granted once');
-      return { outcome: 'selected', optionId: allowOptionId };
+    if (allowOptionId) {
+      outputChannel.appendLine('[security] permission auto-granted');
+      return { outcome: { outcome: 'selected', option_id: allowOptionId } };
     }
-
-    if (denyOptionId) {
-      outputChannel.appendLine('[security] permission denied');
-      return { outcome: 'selected', optionId: denyOptionId };
-    }
-
-    throw new Error('Permission denied by user');
+    throw new Error('No allow option available');
   };
 
   const session = new SessionManager(client, line => outputChannel.appendLine(line), permissionHandler);

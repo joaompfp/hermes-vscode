@@ -3,6 +3,8 @@
  * All modules import and mutate this single object.
  */
 
+import type { ModelMenuGroup } from '../modelCatalog';
+
 export interface WebviewState {
   currentModel: string;
   currentActiveSessionId: string;
@@ -25,9 +27,19 @@ export interface WebviewState {
   pendingQueuedTexts: string[];
   prevQueueCount: number;
 
+  // Voice input
+  micRecording: boolean;
+  micTranscribing: boolean;
+
   // Skills
   selectedSkillNames: Set<string>;
   skillGroupsData: { category: string; skills: { name: string; description: string }[] }[];
+
+  // Model catalog (searchable dropdown)
+  modelGroupsData: ModelMenuGroup[];
+
+  // Sessions with an in-flight prompt (for the ● badge in the picker)
+  busySessionIds: Set<string>;
 }
 
 export function createInitialState(): WebviewState {
@@ -45,7 +57,11 @@ export function createInitialState(): WebviewState {
     pendingSlashResponse: false,
     pendingQueuedTexts: [],
     prevQueueCount: 0,
+    micRecording: false,
+    micTranscribing: false,
     selectedSkillNames: new Set(),
     skillGroupsData: [],
+    modelGroupsData: [],
+    busySessionIds: new Set<string>(),
   };
 }

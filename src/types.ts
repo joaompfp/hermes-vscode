@@ -4,6 +4,7 @@
  */
 
 import type { SkillGroup } from './skillCatalog';
+import type { ModelMenuGroup } from './modelCatalog';
 
 // ── Session & History ────────────────────────────────
 
@@ -70,7 +71,9 @@ export interface ToWebview {
   type:
     | 'append' | 'thinking' | 'toolCall' | 'done'
     | 'error' | 'status' | 'clear' | 'busy'
-    | 'statusBar' | 'sessionList' | 'loadHistory';
+    | 'statusBar' | 'sessionList' | 'loadHistory'
+    | 'recording' | 'micLevel' | 'transcribing' | 'transcription' | 'transcriptionError'
+    | 'modelCatalog';
   text?: string;
   toolName?: string;
   toolStatus?: string;
@@ -96,6 +99,10 @@ export interface ToWebview {
   selectedSkills?: string[];
   skillGroups?: SkillGroup[];
   contextAnnotation?: string;
+  provider?: string;
+  modelGroups?: ModelMenuGroup[];
+  level?: number;
+  busy?: string[];
 }
 
 export interface FromWebview {
@@ -103,7 +110,8 @@ export interface FromWebview {
     | 'send' | 'switchModel' | 'cancel'
     | 'newSession' | 'switchSession'
     | 'attachFile' | 'pasteImage' | 'dropFiles' | 'clearAttachments'
-    | 'toggleSkill' | 'renameSession' | 'deleteSession';
+    | 'toggleSkill' | 'renameSession' | 'deleteSession'
+    | 'micToggle';
   text?: string;
   sessionId?: string;
   model?: string;

@@ -9,19 +9,29 @@ import * as os from 'os';
 import * as path from 'path';
 import { SessionManager } from './sessionManager';
 import { SessionStore } from './sessionStore';
-import { loadHermesModelGroups, ModelMenuGroup } from './modelCatalog';
+import { loadHermesModelGroups, loadSearchableModelGroups, ModelMenuGroup } from './modelCatalog';
 import { loadHermesSkills, SkillGroup } from './skillCatalog';
 import { buildChatHtml, escapeHtml } from './htmlTemplate';
+import { transcribeRecording } from './transcribe';
+import { createMicRecorder } from './record';
 import type { StoredMessage, ToWebview, FromWebview } from './types';
 
 export class ChatPanelProvider implements vscode.WebviewViewProvider {
   public static readonly viewId = 'hermes.chatView';
 
   private view?: vscode.WebviewView;
-  private busy = false;
-  private messageQueue: string[] = [];
-  private lastTurnText = '';
-  private lastTurnTools: StoredMessage[] = [];
+
+  /**
+   * Multi-session state. Each local ChatSession id can have its own in-flight
+   * ACP prompt running in the background; only the FOREGROUND session's
+   * stream is echoed to the webview, everything else accumulates silently
+   * into its stored history.
+   */
+  private busySessions = new Set<string>();
+  private messageQueue: { localId: string; text: string }[] = [];
+  private turnBuf = new Map<string, { text: string; tools: StoredMessage[] }>();
+  /** acp session id → local ChatSession id, for routing session/update events. */
+  private acpToLocal = new Map<string, string>();
 
   private readonly store: SessionStore;
   private readonly modelGroups: ModelMenuGroup[] = loadHermesModelGroups();
@@ -31,6 +41,11 @@ export class ChatPanelProvider implements vscode.WebviewViewProvider {
   private attachedFiles: { name: string; path: string }[] = [];
   private toolCallLocations = new Map<string, { kind: string; paths: string[] }>();
   private readonly mediaRoot: string;
+  private recording = false;
+  /** Local session the recording started in — transcripts follow it even if
+   *  the user switches sessions while the transcription is in flight. */
+  private recordingSessionId: string | null = null;
+  private mic!: ReturnType<typeof createMicRecorder>;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -42,6 +57,7 @@ export class ChatPanelProvider implements vscode.WebviewViewProvider {
   ) {
     this.mediaRoot = path.join(this.context.globalStorageUri.fsPath, 'media');
     fs.mkdirSync(this.mediaRoot, { recursive: true });
+    this.mic = createMicRecorder(this.mediaRoot, this.log);
     this.store = new SessionStore(context);
   }
 
@@ -72,6 +88,7 @@ export class ChatPanelProvider implements vscode.WebviewViewProvider {
     // Emit initial state
     setTimeout(() => {
       this.post({ type: 'statusBar', model: this.initialModel, version: this.hermesVersion, skillGroups: this.skillGroups });
+      this.post({ type: 'modelCatalog', modelGroups: loadSearchableModelGroups() });
       this.broadcastSessions(this.store);
       // Restore last session's history into the view
       if (active && active.messages.length > 0) {
@@ -83,24 +100,40 @@ export class ChatPanelProvider implements vscode.WebviewViewProvider {
       void this.handleFromWebview(msg);
     });
 
-    // Route session updates to the webview
+    // Route session updates BY SESSION: only the foreground session streams
+    // into the visible panel; background sessions keep running and their
+    // output accumulates into their own stored history.
     this.session.onUpdate((event) => {
-      if (event.text) {
-        // Convert MEDIA:/path references to webview-safe img URIs
-        const converted = this.convertMediaPaths(event.text, webviewView.webview);
-        this.lastTurnText += event.text;
-        this.post({ type: 'append', text: converted });
+      const localId = this.acpToLocal.get(event.session_id);
+      if (!localId) {
+        if (event.text || event.thinkingText || event.toolTitle !== undefined) {
+          this.log(`[session] update for unmapped session ${event.session_id} — dropped`);
+        }
+        return;
       }
-      if (event.thinkingText) {
+      const isActive = localId === this.store.activeId;
+      let buf = this.turnBuf.get(localId);
+      if (!buf) { buf = { text: '', tools: [] }; this.turnBuf.set(localId, buf); }
+
+      if (event.text) {
+        buf.text += event.text;
+        if (isActive) {
+          // Convert MEDIA:/path references to webview-safe img URIs
+          this.post({ type: 'append', text: this.convertMediaPaths(event.text, webviewView.webview) });
+        }
+      }
+      if (event.thinkingText && isActive) {
         this.post({ type: 'thinking', text: event.thinkingText });
       }
       if (event.toolTitle !== undefined) {
         if (event.toolTitle === '' && event.toolCallId) {
           // tool_call_update — status change for existing tool
-          this.post({ type: 'toolCall', toolCallId: event.toolCallId, toolStatus: event.toolStatus });
-
-          // Open edited/read files in VS Code editor on completion
-          if (event.toolStatus === 'completed' && event.toolCallId) {
+          if (isActive) {
+            this.post({ type: 'toolCall', toolCallId: event.toolCallId, toolStatus: event.toolStatus });
+          }
+          // Open edited/read files in VS Code editor on completion — foreground
+          // sessions only; background work must not yank the user's editor.
+          if (event.toolStatus === 'completed' && event.toolCallId && isActive) {
             const info = this.toolCallLocations.get(event.toolCallId);
             if (info && info.paths.length > 0 && (info.kind === 'edit' || info.kind === 'read')) {
               for (const filePath of info.paths) {
@@ -111,7 +144,7 @@ export class ChatPanelProvider implements vscode.WebviewViewProvider {
           }
         } else if (event.toolTitle) {
           const icon = event.toolStatus === 'done' || event.toolStatus === 'completed' ? '✓' : event.toolStatus === 'error' ? '✗' : '⋯';
-          this.lastTurnTools.push({ role: 'tool', text: `${icon} ${event.toolTitle}${event.toolDetail ? ': ' + event.toolDetail : ''}` });
+          buf.tools.push({ role: 'tool', text: `${icon} ${event.toolTitle}${event.toolDetail ? ': ' + event.toolDetail : ''}` });
           // Store locations for file-open on completion
           if (event.toolCallId && event.toolLocations?.length && event.toolKind) {
             this.toolCallLocations.set(event.toolCallId, {
@@ -119,45 +152,55 @@ export class ChatPanelProvider implements vscode.WebviewViewProvider {
               paths: event.toolLocations,
             });
           }
-          this.post({
-            type: 'toolCall',
-            toolName: event.toolTitle,
-            toolStatus: event.toolStatus,
-            toolCallId: event.toolCallId,
-            toolDetail: event.toolDetail,
-            toolKind: event.toolKind,
-            toolLocations: event.toolLocations,
-          });
+          if (isActive) {
+            this.post({
+              type: 'toolCall',
+              toolName: event.toolTitle,
+              toolStatus: event.toolStatus,
+              toolCallId: event.toolCallId,
+              toolDetail: event.toolDetail,
+              toolKind: event.toolKind,
+              toolLocations: event.toolLocations,
+            });
+          }
         }
       }
-      // Forward todo state updates to webview
-      if (event.todoState) {
+      // Forward todo state updates to webview (foreground only)
+      if (event.todoState && isActive) {
         this.post({ type: 'statusBar', todoState: event.todoState });
       }
       if (event.done) {
+        this.busySessions.delete(localId);
         // Detect model-switch response and update status bar
-        const modelMatch = /model (?:switched|changed) to:\s*([\w\-\.]+)/i.exec(this.lastTurnText);
-        if (modelMatch) {
+        const modelMatch = /model (?:switched|changed) to:\s*([\w\-\.\/]+)/i.exec(buf.text);
+        if (modelMatch && isActive) {
           this.post({ type: 'statusBar', model: modelMatch[1] });
         }
-        // Persist ACP session ID so Hermes can resume context
-        const acpId = this.session.getSessionId();
-        if (acpId) this.store.setAcpSessionId(acpId);
-        // Persist the turn into session history
-        this.saveTurnToSession();
-        this.post({ type: 'done' });
+        // Persist the turn into that session's history
+        this.saveTurnToSession(localId);
+        this.broadcastSessions();
+        if (isActive) {
+          this.post({ type: 'done' });
+        } else {
+          this.post({ type: 'status', status: `◆ background session "${this.store.findById(localId)?.title ?? '?'}" finished` });
+        }
       }
       if (event.error) {
-        this.lastTurnText = '';
-        this.lastTurnTools = [];
-        this.post({ type: 'error', text: event.error });
+        this.busySessions.delete(localId);
+        buf.text = '';
+        buf.tools = [];
+        if (isActive) this.post({ type: 'error', text: event.error });
+        else this.log(`[session] background error in ${localId}: ${event.error}`);
       }
-      // Status bar live data
-      if (event.model || event.sessionTitle || event.contextUsed !== undefined) {
+      // Status bar live data (foreground only)
+      if (isActive && (event.model || event.sessionTitle || event.contextUsed !== undefined)) {
+        if (event.sessionTitle) {
+          const cur = this.store.findById(localId);
+          if (cur && event.sessionTitle !== cur.title) this.store.rename(localId, event.sessionTitle);
+        }
         this.post({
           type: 'statusBar',
           model: event.model,
-          sessionTitle: event.sessionTitle,
           contextUsed: event.contextUsed,
           contextSize: event.contextSize,
           cachedTokens: event.cachedTokens,
@@ -170,10 +213,11 @@ export class ChatPanelProvider implements vscode.WebviewViewProvider {
     this.view?.webview.postMessage(msg);
   }
 
-  private saveTurnToSession(): void {
-    this.store.addTurnMessages(this.lastTurnTools, this.lastTurnText);
-    this.lastTurnText = '';
-    this.lastTurnTools = [];
+  private saveTurnToSession(localId: string): void {
+    const buf = this.turnBuf.get(localId);
+    if (!buf) return;
+    this.store.addTurnMessagesTo(localId, buf.tools, buf.text);
+    this.turnBuf.delete(localId);
   }
 
   private resolveWorkingDirectory(): string {
@@ -227,40 +271,50 @@ export class ChatPanelProvider implements vscode.WebviewViewProvider {
         this.post({ type: 'statusBar', contextAnnotation: lines.join('') });
       }
 
-      if (this.busy) {
+      const activeId = this.store.activeId;
+      if (this.busySessions.has(activeId)) {
         this.log('[ui] queue + interrupt');
-        this.messageQueue.push(msg.text);
+        this.messageQueue.push({ localId: activeId, text: msg.text });
         this.post({ type: 'busy', active: true, queued: this.messageQueue.length });
-        // Interrupt: cancel current prompt so queue drains immediately
-        // (matches Hermes TUI busy_input_mode: interrupt)
-        await this.session.cancel();
+        // Interrupt: cancel the FOREGROUND prompt so the queue drains
+        // immediately (matches Hermes TUI busy_input_mode: interrupt).
+        // Background sessions are untouched.
+        await this.session.cancel(this.acpToLocal.get(activeId));
       } else {
-        void this.runPrompt(msg.text);
+        void this.runPrompt(activeId, msg.text);
       }
 
     } else if (msg.type === 'cancel') {
       this.log(`[ui] cancel (${this.messageQueue.length} queued kept)`);
       // Don't clear the queue — queued messages should be sent after cancel
-      this.lastTurnText = '';
-      this.lastTurnTools = [];
-      await this.session.cancel();
+      const buf = this.turnBuf.get(this.store.activeId);
+      if (buf) { buf.text = ''; buf.tools = []; }
+      this.busySessions.delete(this.store.activeId);
+      await this.session.cancel(this.acpToLocal.get(this.store.activeId));
 
     } else if (msg.type === 'switchModel' && msg.model) {
       this.log(`[ui] switch model ${msg.model}`);
-      const command = `/model ${msg.model}`;
+      // Menu commands are `provider:model` composites (e.g. `openrouter:openai/gpt-5.6-sol`).
+      // Hermes's /model parser deliberately does NOT convert vendor:model → vendor/model when
+      // the input contains a slash (colons there can be variant tags like :free), so a composite
+      // id is looked up literally and fails. Translate to Hermes's supported --provider flag.
+      const sep = msg.model.indexOf(':');
+      const command = sep > 0
+        ? `/model ${msg.model.slice(sep + 1)} --provider ${msg.model.slice(0, sep)}`
+        : `/model ${msg.model}`;
+      const activeId = this.store.activeId;
       this.messageQueue = [];
-      this.lastTurnText = '';
-      this.lastTurnTools = [];
-      if (this.busy) {
-        await this.session.cancel();
+      if (this.busySessions.has(activeId)) {
+        await this.session.cancel(this.acpToLocal.get(activeId));
       }
-      void this.runPrompt(command);
+      this.busySessions.delete(activeId);
+      void this.runPrompt(activeId, command);
 
     } else if (msg.type === 'newSession') {
       this.log('[ui] new session');
       this.messageQueue = [];
-      this.lastTurnText = '';
-      this.lastTurnTools = [];
+      // Pointer reset only — the previous ACP session keeps living server-side,
+      // so any in-flight background turn keeps running.
       this.session.reset();
       this.store.createSession('new session');
       this.post({ type: 'clear' });
@@ -269,20 +323,31 @@ export class ChatPanelProvider implements vscode.WebviewViewProvider {
     } else if (msg.type === 'switchSession' && msg.sessionId) {
       this.log(`[ui] switch session ${msg.sessionId}`);
       const target = this.store.switchTo(msg.sessionId);
-      if (!target) return;
+      if (!target) {
+        this.log('[ui] switch ignored — session not found or already active');
+        return;
+      }
 
       this.messageQueue = [];
-      this.lastTurnText = '';
-      this.lastTurnTools = [];
-      this.session.reset();
-      if (target.acpSessionId) {
-        this.session.setStoredSessionId(target.acpSessionId);
-        this.log(`[session] will attempt resume of ACP session ${target.acpSessionId}`);
+      // Switch WITHOUT tearing anything down: the previously-foreground
+      // session keeps streaming in the background; we only re-point where
+      // the next prompt goes. The target is loaded lazily (session/load)
+      // on its next prompt if it isn't already live in the Hermes process.
+      const candidate = this.acpCandidateFor(target.id);
+      if (candidate && this.session.isKnownLive(candidate)) {
+        this.session.activateLive(candidate);
+      } else if (candidate) {
+        this.session.reset();
+        this.session.setStoredSessionId(candidate);
+      } else {
+        this.session.reset();
       }
 
       this.post({ type: 'clear' });
       this.post({ type: 'statusBar', sessionTitle: target.title });
       this.broadcastSessions(this.store);
+      // Restore the foreground busy state for the target session
+      this.post({ type: 'busy', active: this.busySessions.has(target.id), queued: 0 });
 
       if (target.messages.length > 0) {
         this.post({ type: 'loadHistory', history: target.messages, activeSessionId: target.id });
@@ -325,6 +390,45 @@ export class ChatPanelProvider implements vscode.WebviewViewProvider {
     } else if (msg.type === 'clearAttachments') {
       this.attachedFiles = [];
 
+    } else if (msg.type === 'micToggle') {
+      // Voice input — record in the extension host (webview mic is blocked by
+      // the sandboxed iframe permissions policy, vscode#113916).
+      // The HOST owns the recording state; the webview button is a dumb
+      // toggle. All UI state changes flow back from here, so the button can
+      // never drift out of phase with the actual recorder.
+      if (this.recording) {
+        this.recording = false;
+        this.post({ type: 'transcribing' });
+        let wavPath = '';
+        try {
+          wavPath = await this.mic.stop();
+          await this.finishRecording(wavPath);
+        } catch (err) {
+          this.log(`[stt] transcription failed: ${err}`);
+          this.post({ type: 'transcriptionError', text: String(err) });
+        }
+        return;
+      }
+
+      this.recording = true;
+      this.recordingSessionId = this.store.activeId;
+      try {
+        let lastLevelPost = 0;
+        await this.mic.start(
+          (level) => {
+            const now = Date.now();
+            if (now - lastLevelPost < 100) return; // throttle to ~10 fps
+            lastLevelPost = now;
+            this.post({ type: 'micLevel', level });
+          },
+          (wav) => { this.recording = false; void this.finishRecording(wav); }); // 60s auto-stop
+        this.post({ type: 'recording' });
+      } catch (err) {
+        this.recording = false;
+        this.log(`[mic] start failed: ${err}`);
+        this.post({ type: 'transcriptionError', text: String(err) });
+      }
+
     } else if (msg.type === 'renameSession' && msg.sessionId) {
       const s = this.store.allSessions().find(s => s.id === msg.sessionId);
       if (!s) return;
@@ -336,14 +440,19 @@ export class ChatPanelProvider implements vscode.WebviewViewProvider {
       if (newName !== undefined && newName.trim()) {
         this.store.rename(msg.sessionId, newName.trim());
         this.broadcastSessions(this.store);
+        void this.runPrompt(msg.sessionId, `/title ${newName.trim().slice(0, 60)}`);
         if (msg.sessionId === this.store.activeId) {
           this.post({ type: 'statusBar', sessionTitle: newName.trim().slice(0, 60) });
-          void this.runPrompt(`/title ${newName.trim().slice(0, 60)}`);
         }
       }
 
     } else if (msg.type === 'deleteSession' && msg.sessionId) {
+      if (this.busySessions.has(msg.sessionId)) {
+        this.log('[ui] refusing delete — session is running');
+        return;
+      }
       if (this.store.deleteSession(msg.sessionId)) {
+        this.busySessions.delete(msg.sessionId);
         this.broadcastSessions(this.store);
       }
 
@@ -368,10 +477,59 @@ export class ChatPanelProvider implements vscode.WebviewViewProvider {
     this.post({ type: 'statusBar', attachedFiles: this.attachedFiles.map(f => ({ name: f.name, path: f.path })) });
   }
 
-  private async runPrompt(text: string): Promise<void> {
-    this.log(`[ui] run prompt (${text.length} chars)`);
-    this.busy = true;
-    this.post({ type: 'busy', active: true, queued: this.messageQueue.length });
+  /**
+   * The ACP session id a local session may resume, if any. Legacy sessions
+   * share a stamped id — if another session owns it, this session gets a
+   * FRESH ACP session instead of hijacking someone else's stream.
+   */
+  private acpCandidateFor(localId: string): string | undefined {
+    const s = this.store.findById(localId);
+    if (!s?.acpSessionId) return undefined;
+    const owner = this.store.findByAcpId(s.acpSessionId);
+    return owner && owner.id !== localId ? undefined : s.acpSessionId;
+  }
+
+  /** Transcribe a finished recording and deliver it to the session where the
+   *  recording started — even if the user switched sessions in the meantime. */
+  private async finishRecording(wavPath: string): Promise<void> {
+    const targetId = this.recordingSessionId ?? this.store.activeId;
+    this.recordingSessionId = null;
+    try {
+      this.log(`[stt] transcribing recording (${wavPath}) → session ${targetId}`);
+      const result = await transcribeRecording(wavPath, this.log);
+      // Routing is decided AFTER the transcription completes — the user may
+      // have switched sessions during the await. Evaluating it earlier used
+      // the pre-switch state and delivered transcripts to the wrong session.
+      const isTarget = targetId === this.store.activeId;
+      if (result.text && !isTarget) {
+        // User switched away mid-transcription: send it straight to the
+        // original session instead of whatever is open now.
+        const title = this.store.findById(targetId)?.title ?? '?';
+        this.log(`[stt] transcript routed to original session "${title}"`);
+        this.post({ type: 'status', status: `🎙 transcript delivered to session "${title}"` });
+        this.store.addUserMessageTo(targetId, result.text);
+        void this.runPrompt(targetId, result.text);
+        return;
+      }
+      this.post({ type: 'transcription', text: result.text, provider: result.provider });
+    } catch (err) {
+      this.log(`[stt] transcription failed: ${err}`);
+      this.post({ type: 'transcriptionError', text: String(err) });
+    } finally {
+      for (const f of [wavPath, wavPath.replace(/\.wav$/, '-norm.wav')]) {
+        try { fs.unlinkSync(f); } catch { /* best effort */ }
+      }
+    }
+  }
+
+  private async runPrompt(localId: string, text: string): Promise<void> {
+    const isActive = localId === this.store.activeId;
+    this.log(`[ui] run prompt ${localId} (${text.length} chars)`);
+    this.busySessions.add(localId);
+    // Broadcast immediately so the picker's ● badge appears while running,
+    // not only when the turn completes.
+    this.broadcastSessions();
+    if (isActive) this.post({ type: 'busy', active: true, queued: this.messageQueue.length });
     const cwd = this.resolveWorkingDirectory();
 
     // Prepend IDE context + attached file for regular messages (not slash commands)
@@ -402,23 +560,32 @@ export class ChatPanelProvider implements vscode.WebviewViewProvider {
     }
 
     try {
-      await this.session.sendPrompt(prompt, cwd);
+      // Bind the local session to its ACP session (creating or resuming as
+      // needed) — explicitly, not via the active pointer, so background
+      // prompts never steal the foreground slot.
+      const acpId = await this.session.ensureSessionFor(this.acpCandidateFor(localId), cwd);
+      this.acpToLocal.set(acpId, localId);
+      this.store.setAcpSessionIdFor(localId, acpId);
+      await this.session.sendPromptTo(acpId, prompt);
     } catch (err) {
       const msg = String(err);
+      this.busySessions.delete(localId);
       if (msg.includes('Cancelled')) {
-        this.post({ type: 'done' });
+        if (isActive) this.post({ type: 'done' });
       } else {
         this.log(`[ui] prompt error ${msg}`);
-        this.post({ type: 'error', text: msg });
+        if (isActive) this.post({ type: 'error', text: msg });
       }
     } finally {
+      this.busySessions.delete(localId);
       this.log('[ui] prompt finished');
-      this.busy = false;
       if (this.messageQueue.length > 0) {
         const next = this.messageQueue.shift()!;
-        this.post({ type: 'busy', active: true, queued: this.messageQueue.length });
-        void this.runPrompt(next);
-      } else {
+        if (next.localId === this.store.activeId) {
+          this.post({ type: 'busy', active: true, queued: this.messageQueue.length });
+        }
+        void this.runPrompt(next.localId, next.text);
+      } else if (isActive) {
         this.post({ type: 'busy', active: false, queued: 0 });
       }
     }
@@ -503,12 +670,13 @@ export class ChatPanelProvider implements vscode.WebviewViewProvider {
   }
 
 
-  private broadcastSessions(_store: SessionStore): void {
+  private broadcastSessions(_store: SessionStore = this.store): void {
     this.post({
       type: 'sessionList',
       sessions: _store.allSessionsReversed(),
       activeSessionId: _store.activeId,
       sessionTitle: _store.active()?.title,
+      busy: [...this.busySessions],
     });
   }
 

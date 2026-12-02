@@ -34,6 +34,14 @@ export class SessionStore {
 
   allSessions(): ChatSession[] { return this.sessions; }
 
+  findById(sessionId: string): ChatSession | undefined {
+    return this.sessions.find(s => s.id === sessionId);
+  }
+
+  findByAcpId(acpId: string): ChatSession | undefined {
+    return this.sessions.find(s => s.acpSessionId === acpId);
+  }
+
   allSessionsReversed(): ChatSession[] { return [...this.sessions].reverse(); }
 
   // ── Create / Switch / Delete ───────────────────────
@@ -76,7 +84,12 @@ export class SessionStore {
 
   /** Auto-title the active session from the first user message. Returns the new title or null. */
   autoTitle(text: string): string | null {
-    const s = this.active();
+    return this.autoTitleFor(this.activeSessionId, text);
+  }
+
+  /** Auto-title a specific session from its first user message. */
+  autoTitleFor(sessionId: string, text: string): string | null {
+    const s = this.findById(sessionId);
     if (!s) return null;
     if (s.messages.some(m => m.role === 'user')) return null; // already titled
     s.title = text.slice(0, 38).replace(/\s+/g, ' ').trim();
@@ -88,7 +101,11 @@ export class SessionStore {
   // ── Message storage ────────────────────────────────
 
   addUserMessage(text: string): void {
-    const s = this.active();
+    this.addUserMessageTo(this.activeSessionId, text);
+  }
+
+  addUserMessageTo(sessionId: string, text: string): void {
+    const s = this.findById(sessionId);
     if (s) {
       s.messages.push({ role: 'user', text });
       this.persist();
@@ -96,7 +113,11 @@ export class SessionStore {
   }
 
   addTurnMessages(tools: StoredMessage[], agentText: string): void {
-    const s = this.active();
+    this.addTurnMessagesTo(this.activeSessionId, tools, agentText);
+  }
+
+  addTurnMessagesTo(sessionId: string, tools: StoredMessage[], agentText: string): void {
+    const s = this.findById(sessionId);
     if (!s) return;
     for (const t of tools) s.messages.push(t);
     if (agentText.trim()) s.messages.push({ role: 'agent', text: agentText });
@@ -109,11 +130,22 @@ export class SessionStore {
   // ── ACP session ID ─────────────────────────────────
 
   setAcpSessionId(acpId: string): void {
-    const s = this.active();
-    if (s && s.acpSessionId !== acpId) {
-      s.acpSessionId = acpId;
-      this.persist();
+    this.setAcpSessionIdFor(this.activeSessionId, acpId);
+  }
+
+  setAcpSessionIdFor(sessionId: string, acpId: string): void {
+    const s = this.findById(sessionId);
+    if (!s || s.acpSessionId === acpId) return;
+    s.acpSessionId = acpId;
+    // An ACP session can belong to exactly ONE chat session. Legacy sessions
+    // all carry the same stamped id (pre-parallel code set the active ACP id
+    // on every 'done') — clear duplicates or routing becomes ambiguous.
+    for (const other of this.sessions) {
+      if (other.id !== sessionId && other.acpSessionId === acpId) {
+        other.acpSessionId = undefined;
+      }
     }
+    this.persist();
   }
 
   getAcpSessionId(): string | undefined {

@@ -6,6 +6,8 @@ export interface ModelMenuItem {
   id: string;
   label: string;
   command: string;
+  /** Shown in the dropdown's default (unsearched) view. */
+  pinned?: boolean;
 }
 
 export interface ModelMenuGroup {
@@ -23,6 +25,9 @@ interface HermesModelCache {
     models?: Record<string, HermesModelRecord>;
   };
   openai?: {
+    models?: Record<string, HermesModelRecord>;
+  };
+  openrouter?: {
     models?: Record<string, HermesModelRecord>;
   };
 }
@@ -50,6 +55,31 @@ const OPENAI_CODEX_MODEL_IDS = [
   'gpt-5.3-codex-spark',
 ];
 
+// Models routed through OpenRouter (provider/model-id format from cache)
+const OPENROUTER_MODEL_IDS = [
+  'anthropic/claude-opus-4.8',
+  'anthropic/claude-opus-4.8-fast',
+  'anthropic/claude-opus-4.7',
+  'anthropic/claude-sonnet-5',
+  'anthropic/claude-sonnet-4.6',
+  'anthropic/claude-haiku-4.5',
+  'anthropic/claude-opus-4.6',
+  'anthropic/claude-opus-4.5',
+  'openai/gpt-5.6-sol',
+  'openai/gpt-5.6-sol-pro',
+  'openai/gpt-5.5',
+  'openai/gpt-5.5-pro',
+  'openai/gpt-5.4-mini',
+  'google/gemini-3-pro-preview',
+  'google/gemini-3.1-pro-preview',
+  'google/gemini-2.5-pro',
+  'deepseek/deepseek-chat-v3.1',
+  'deepseek/deepseek-r1-0528',
+  'qwen/qwen3.8-max-0902',
+  'z-ai/glm-5.3-flash',
+  'minimax/abab7.5-flash',
+];
+
 const FALLBACK_LABELS: Record<string, string> = {
   'claude-opus-4-1-20250805': 'Claude Opus 4.1',
   'claude-opus-4-20250514': 'Claude Opus 4',
@@ -68,6 +98,28 @@ const FALLBACK_LABELS: Record<string, string> = {
   'gpt-5.1-codex-max': 'GPT-5.1 Codex Max',
   'gpt-5.1-codex-mini': 'GPT-5.1 Codex mini',
   'gpt-5.3-codex-spark': 'GPT-5.3 Codex Spark',
+  // OpenRouter model display labels
+  'anthropic/claude-opus-4.8': 'Claude Opus 4.8',
+  'anthropic/claude-opus-4.8-fast': 'Claude Opus 4.8 Fast',
+  'anthropic/claude-opus-4.7': 'Claude Opus 4.7',
+  'anthropic/claude-sonnet-5': 'Claude Sonnet 5',
+  'anthropic/claude-sonnet-4.6': 'Claude Sonnet 4.6',
+  'anthropic/claude-haiku-4.5': 'Claude Haiku 4.5',
+  'anthropic/claude-opus-4.6': 'Claude Opus 4.6',
+  'anthropic/claude-opus-4.5': 'Claude Opus 4.5',
+  'openai/gpt-5.6-sol': 'GPT-5.6 Sol',
+  'openai/gpt-5.6-sol-pro': 'GPT-5.6 Sol Pro',
+  'openai/gpt-5.5': 'GPT-5.5',
+  'openai/gpt-5.5-pro': 'GPT-5.5 Pro',
+  'openai/gpt-5.4-mini': 'GPT-5.4 Mini',
+  'google/gemini-3-pro-preview': 'Gemini 3 Pro',
+  'google/gemini-3.1-pro-preview': 'Gemini 3.1 Pro',
+  'google/gemini-2.5-pro': 'Gemini 2.5 Pro',
+  'deepseek/deepseek-chat-v3.1': 'DeepSeek V3.1',
+  'deepseek/deepseek-r1-0528': 'DeepSeek R1',
+  'qwen/qwen3.8-max-0902': 'Qwen 3.8 Max',
+  'z-ai/glm-5.3-flash': 'GLM 5.3 Flash',
+  'minimax/abab7.5-flash': 'MiniMax ABAB7.5 Flash',
 };
 
 function readCache(): HermesModelCache | null {
@@ -99,16 +151,52 @@ function buildGroup(
       id,
       label: itemLabel(id, models?.[id]),
       command: `${commandPrefix}:${id}`,
+      pinned: true,
     })),
   };
+}
+
+/**
+ * Full searchable catalog: every OpenRouter model in the models.dev cache
+ * (curated ids first, flagged `pinned`), plus the native Anthropic / OpenAI
+ * Codex groups. Powers the searchable model dropdown in the webview.
+ * Switching validates through Hermes's own switch_model, so any cached
+ * OpenRouter id is selectable.
+ */
+export function loadSearchableModelGroups(): ModelMenuGroup[] {
+  const cache = readCache();
+  const openrouter = cache?.openrouter?.models;
+  const hasCache = !!openrouter && Object.keys(openrouter).length > 0;
+
+  const curatedIds = hasCache
+    ? OPENROUTER_MODEL_IDS.filter((id) => openrouter[id])
+    : [...OPENROUTER_MODEL_IDS];
+  const extraIds = hasCache
+    ? Object.keys(openrouter).filter((id) => !OPENROUTER_MODEL_IDS.includes(id))
+    : [];
+
+  const openRouterItems: ModelMenuItem[] = [...curatedIds, ...extraIds].map((id) => ({
+    id,
+    label: itemLabel(id, openrouter?.[id]),
+    command: `openrouter:${id}`,
+    pinned: curatedIds.includes(id) || undefined,
+  }));
+
+  return [
+    { group: 'OpenRouter', items: openRouterItems },
+    buildGroup('Anthropic', 'anthropic', ANTHROPIC_MODEL_IDS, cache?.anthropic?.models),
+    buildGroup('OpenAI Codex', 'openai-codex', OPENAI_CODEX_MODEL_IDS, cache?.openai?.models),
+  ];
 }
 
 export function loadHermesModelGroups(): ModelMenuGroup[] {
   const cache = readCache();
   const anthropic = cache?.anthropic?.models;
   const openai = cache?.openai?.models;
+  const openrouter = cache?.openrouter?.models;
 
   return [
+    buildGroup('OpenRouter', 'openrouter', OPENROUTER_MODEL_IDS, openrouter),
     buildGroup('Anthropic', 'anthropic', ANTHROPIC_MODEL_IDS, anthropic),
     buildGroup('OpenAI Codex', 'openai-codex', OPENAI_CODEX_MODEL_IDS, openai),
   ];

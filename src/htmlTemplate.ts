@@ -34,25 +34,6 @@ function initialModelLabel(config: TemplateConfig): string {
   return config.initialModel;
 }
 
-function buildModelMenuItems(config: TemplateConfig): string {
-  const { modelGroups, initialModel } = config;
-  const allItems = modelGroups.flatMap(g => g.items);
-  const currentInList = allItems.find(m => m.id === initialModel || m.command === initialModel);
-  const extra = currentInList ? [] : [{ id: initialModel, label: initialModel, command: initialModel }];
-
-  return modelGroups.map(group => {
-    const items = group.items.map(m => {
-      const active = (m.id === initialModel || m.command === initialModel) ? ' active' : '';
-      const suffix = m.command === m.id
-        ? ''
-        : `<span style="opacity:0.45;font-size:0.82em"> ${escapeHtml(m.command)}</span>`;
-      return `<div class="model-option${active}" data-command="${escapeHtml(m.command)}">${escapeHtml(m.label)}${suffix}</div>`;
-    }).join('');
-    return `<div class="model-group-label">${escapeHtml(group.group)}</div>${items}`;
-  }).join('<div class="model-sep"></div>') +
-  extra.map(m => `<div class="model-option active" data-command="${escapeHtml(m.command)}">${escapeHtml(m.label)}</div>`).join('');
-}
-
 export function buildChatHtml(config: TemplateConfig): string {
   const { webview, extensionUri } = config;
 
@@ -69,7 +50,6 @@ export function buildChatHtml(config: TemplateConfig): string {
   ).join('');
 
   const modelLabel = initialModelLabel(config);
-  const modelMenuHtml = buildModelMenuItems(config);
 
   return /* html */ `<!DOCTYPE html>
 <html lang="en">
@@ -104,7 +84,8 @@ ${CSS_TEMPLATE}
     </div>
     <div id="session-picker" class="status-dropdown" style="display:none"></div>
     <div id="model-menu" style="display:none">
-      ${modelMenuHtml}
+      <input id="model-search" type="text" placeholder="Search models…" autocomplete="off" spellcheck="false"/>
+      <div id="model-menu-list"></div>
     </div>
   </div>
   <div id="messages">
@@ -131,6 +112,10 @@ ${CSS_TEMPLATE}
   <div id="queue-status"></div>
   <div id="bottom-bar">
     <button class="cmd-btn" id="attach-btn" title="Attach file"><span class="btn-icon">⊕</span></button>
+    <div class="btn-wrap">
+      <button class="cmd-btn" id="mic-btn" title="Voice input — record, transcribe, send"><span class="btn-icon">🎙</span></button>
+      <div id="mic-meter" style="display:none"><div id="mic-meter-fill"></div></div>
+    </div>
     <div class="btn-wrap">
       <button class="cmd-btn" id="skills-btn" title="Skills"><span class="btn-icon">✦</span></button>
       <div id="skills-menu" style="display:none"></div>
@@ -315,6 +300,16 @@ const CSS_TEMPLATE = /* css */ `
     }
     .status-dropdown .menu-item:hover { background: var(--gold-subtle); }
     .status-dropdown .menu-item.active { color: var(--gold); font-weight: 600; }
+    .session-running {
+      color: var(--gold);
+      font-size: 0.8em;
+      flex-shrink: 0;
+      animation: session-running-pulse 1.6s ease-in-out infinite;
+    }
+    @keyframes session-running-pulse {
+      0%, 100% { opacity: 0.45; }
+      50%      { opacity: 1; }
+    }
     .status-dropdown .menu-item .item-meta {
       opacity: 0.4; font-size: 0.85em; margin-left: auto; flex-shrink: 0;
     }
@@ -537,7 +532,55 @@ const CSS_TEMPLATE = /* css */ `
       color: var(--vscode-descriptionForeground);
       padding: 1px 4px;
     }
-    .thinking-status { font-style: italic; color: var(--gold); opacity: 0.75; }
+    .thinking-status {
+      font-style: italic; color: var(--gold); opacity: 0.75;
+      white-space: pre-wrap; word-break: break-word; line-height: 1.4;
+    }
+
+    /* ── Collapsed thinking blocks ─────────────────────── */
+    .thinking-block {
+      margin: 1px 0;
+      font-size: 0.78em;
+    }
+    .thinking-summary {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      padding: 2px 4px;
+      cursor: pointer;
+      color: var(--gold);
+      opacity: 0.8;
+      border-radius: 3px;
+      user-select: none;
+    }
+    .thinking-summary:hover { opacity: 1; background: rgba(245,197,66,0.06); }
+    .thinking-icon { flex-shrink: 0; }
+    .thinking-preview {
+      font-style: italic;
+      opacity: 0.75;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+      flex: 1;
+    }
+    .thinking-toggle {
+      flex-shrink: 0;
+      opacity: 0.65;
+      font-size: 0.85em;
+    }
+    .thinking-full {
+      margin: 2px 4px 6px 16px;
+      padding-left: 8px;
+      border-left: 2px solid rgba(245,197,66,0.2);
+      font-style: italic;
+      color: var(--gold);
+      opacity: 0.7;
+      white-space: pre-wrap;
+      word-break: break-word;
+      line-height: 1.45;
+    }
+    .thinking-block.expanded .thinking-full { display: block; }
 
     /* ── Markdown typography ────────────────────────── */
     .msg.agent p          { margin: 0.5em 0; white-space: normal; }
@@ -723,8 +766,22 @@ const CSS_TEMPLATE = /* css */ `
       background: var(--vscode-dropdown-background, var(--vscode-sideBar-background));
       border: 1px solid var(--vscode-dropdown-border, var(--vscode-sideBarSectionHeader-border));
       border-top: none; border-radius: 0 0 4px 4px;
-      min-width: 180px; z-index: 200; overflow: hidden;
-      max-height: 350px; overflow-y: auto;
+      min-width: 260px; z-index: 200; overflow: hidden;
+    }
+    #model-search {
+      width: 100%; border: none; outline: none;
+      background: transparent; color: var(--vscode-input-foreground);
+      font-family: var(--ui-font); font-size: 0.85em;
+      padding: 7px 10px 6px;
+      border-bottom: 1px solid var(--vscode-sideBarSectionHeader-border);
+    }
+    #model-search::placeholder { color: var(--vscode-descriptionForeground); opacity: 0.6; }
+    #model-menu-list { max-height: 340px; overflow-y: auto; padding-bottom: 4px; }
+    .model-option .model-id { opacity: 0.45; font-size: 0.78em; margin-left: 6px; }
+    .model-option.highlight { background: var(--gold-subtle); color: var(--gold); }
+    .model-menu-hint {
+      padding: 4px 10px 2px; font-size: 0.7em; font-family: var(--ui-font);
+      color: var(--vscode-descriptionForeground); opacity: 0.65; font-style: italic;
     }
     .model-option {
       padding: 5px 10px; font-size: 0.85em; font-family: var(--ui-font);
@@ -754,6 +811,41 @@ const CSS_TEMPLATE = /* css */ `
     .cmd-btn:active { background: var(--gold-subtle); }
     .cmd-btn .btn-icon { font-size: 1.3em; }
     #skills-btn.has-skills { color: var(--gold); border-color: var(--gold-border); }
+
+    /* Mic — voice input. Red pulse while recording, gold while transcribing. */
+    /* Live mic level meter — pops out above the mic button while recording */
+    #mic-meter {
+      position: absolute; bottom: calc(100% + 4px); left: 0;
+      width: 72px; height: 9px; border-radius: 4px;
+      border: 1px solid var(--vscode-input-border, rgba(128,128,128,0.3));
+      background: var(--vscode-input-background);
+      overflow: hidden; pointer-events: none;
+    }
+    #mic-meter-fill {
+      height: 100%; width: 0%;
+      background: var(--gold);
+      border-radius: 3px;
+      transition: width 0.12s ease-out;
+    }
+    #mic-meter-fill.loud { background: var(--vscode-errorForeground, #C94040); }
+    #mic-btn.recording {
+      color: var(--vscode-errorForeground, #C94040);
+      border-color: currentColor;
+      animation: mic-pulse 1.2s ease-in-out infinite;
+    }
+    #mic-btn.transcribing {
+      color: var(--gold);
+      border-color: var(--gold-border);
+      animation: mic-pulse-gold 1.2s ease-in-out infinite;
+    }
+    @keyframes mic-pulse {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(201, 64, 64, 0.30); }
+      50%      { box-shadow: 0 0 0 3px rgba(201, 64, 64, 0.30); }
+    }
+    @keyframes mic-pulse-gold {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(245, 197, 66, 0.25); }
+      50%      { box-shadow: 0 0 0 3px rgba(245, 197, 66, 0.25); }
+    }
 
     /* Overflow menu — anchored to its .btn-wrap parent (next to the / button) */
     #overflow-menu {

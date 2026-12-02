@@ -11,7 +11,7 @@ src/
   sessionManager.ts  — ACP session lifecycle, streaming dedup, tool/todo extraction
   chatPanel.ts       — WebviewViewProvider: all HTML/CSS, session history, file integration
   webview/main.ts    — runs inside webview sandbox: streaming, markdown, session picker UI
-  modelCatalog.ts    — loads model menu from ~/.hermes/models_dev_cache.json with fallbacks
+  modelCatalog.ts    — model menu from ~/.hermes/models_dev_cache.json: curated pinned list + full searchable catalog (382 OpenRouter models) for the dropdown search
   skillCatalog.ts    — loads skills from ~/.hermes/skills/ directory tree
 resources/
   hermes-icon.svg    — SVG activity bar icon (winged sandal, currentColor)
@@ -52,6 +52,8 @@ When a `tool_call` with `kind: "edit"` and `locations[]` completes, the extensio
 
 Sessions stored in VS Code `workspaceState` under key `hermes.sessions`. Each session stores `acpSessionId` for resume. On extension restart, the stored ACP session ID is passed to `SessionManager` which skips `session/new` and reuses the old session (if Hermes still has it).
 
+**Parallel sessions**: the host is the single source of truth — `ensureSessionFor()`/`sendPromptTo()` address ACP sessions explicitly (no active-pointer dependency), and `session/update` events are routed by `session_id` via `acpToLocal`. Only the foreground session streams to the webview; background sessions accumulate into `turnBuf` and are saved to their history on `done` (picker shows a pulsing gold ● while running; a status note fires when a background session finishes). Switching sessions never resets Hermes state — the pointer just re-points (session/load happens lazily on the next prompt for non-live sessions). Deleting a running session is refused. Hermes's ACP server runs prompts on a 4-worker thread pool, so up to 4 sessions can generate concurrently.
+
 Rename sends `/title <name>` to Hermes for persistence in state.db.
 
 ## Todo overlay
@@ -69,6 +71,24 @@ Tool calls use `kind` field for display labels via `KIND_LABELS` map in webview/
 - Compression/summary: `provider: ollama`, `model: qwen3.5:397b-cloud`
 - Main model: `claude-sonnet-4-6` via `anthropic` provider
 - Toolset: `hermes-cli`
+
+## Voice input (mic button)
+
+Mic button in the composer bottom bar: the webview sends a dumb 'micToggle' — the HOST
+owns recording state and echoes 'recording'/'transcribing' back (webview state drifts
+anti-phase otherwise). Recording: host-side arecord raw-PCM streaming; live log-scaled
+level meter posted ~10fps; 60s auto-stop. Original note: the webview only signals start/stop (webview
+mic is blocked by the sandboxed-iframe permissions policy, vscode#113916). The
+extension host records via `arecord` streaming raw PCM to stdout — live peak level
+per chunk is posted to the webview as a gold meter above the mic button (throttled
+to ~10fps). On stop, ffmpeg wraps the PCM into a WAV, which is transcribed via
+Hermes's own stack
+(`tools/transcription_tools.py` in the Hermes venv — honors `stt:` in config.yaml,
+provider `local` faster-whisper) and falls back to OpenRouter `openai/whisper-1`
+(key from `~/.hermes/.env`). Transcript is appended to the input and auto-sent.
+Settings: `hermes.stt.provider` (auto|local|openrouter), `hermes.stt.pythonPath`,
+`hermes.stt.repoPath`. Recordings are temp files in globalStorage/media, deleted
+after transcription.
 
 ## Known limitations
 

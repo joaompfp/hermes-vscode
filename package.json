@@ -2,7 +2,7 @@
   "name": "hermes-ai-agent",
   "displayName": "Hermes AI Agent",
   "description": "VS Code sidebar for the Hermes AI agent. Streams chat, runs tools, manages sessions. Multi-model (Claude, Codex). Communicates over ACP.",
-  "version": "3.0.0",
+  "version": "3.1.1",
   "publisher": "joaompfp",
   "author": "joao",
   "license": "MIT",
@@ -94,6 +94,26 @@
           "type": "boolean",
           "default": false,
           "description": "Enable diagnostic ACP logs in the Hermes output channel."
+        },
+        "hermes.stt.provider": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "local",
+            "openrouter"
+          ],
+          "default": "auto",
+          "description": "Speech-to-text backend for the mic button. auto = Hermes local whisper (config.yaml stt) with OpenRouter fallback."
+        },
+        "hermes.stt.pythonPath": {
+          "type": "string",
+          "default": "",
+          "description": "Python interpreter used for local whisper transcription. Empty = Hermes venv (~/.hermes/hermes-agent/.venv|venv)."
+        },
+        "hermes.stt.repoPath": {
+          "type": "string",
+          "default": "",
+          "description": "Hermes agent checkout root containing tools/transcription_tools.py. Empty = ~/.hermes/hermes-agent."
         }
       }
     }

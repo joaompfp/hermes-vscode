@@ -14,9 +14,10 @@ type Vscode = { postMessage(msg: FromWebview): void };
 export function closeAllDropdowns(els: {
   modelMenu: HTMLElement; sessionPicker: HTMLElement;
   skillsMenu: HTMLElement; overflowMenu: HTMLElement;
-  cmdArgPopover?: HTMLElement;
+  cmdArgPopover?: HTMLElement; modelSearch?: HTMLInputElement;
 }): void {
   els.modelMenu.style.display = 'none';
+  if (els.modelSearch) els.modelSearch.value = '';
   els.sessionPicker.style.display = 'none';
   els.skillsMenu.style.display = 'none';
   els.overflowMenu.style.display = 'none';
@@ -38,8 +39,11 @@ export function buildSessionPicker(
 
   container.innerHTML = sessions.map(s => {
     const isActive = s.id === activeId;
+    // Gold dot = this session has an in-flight prompt (running in background)
+    const running = state.busySessionIds.has(s.id) ? '<span class="session-running" title="running">●</span>' : '';
     return `<div class="menu-item${isActive ? ' active' : ''}" data-session-id="${s.id}">
       ${isActive ? '✓ ' : ''}<span style="overflow:hidden;text-overflow:ellipsis;flex:1">${DOMPurify.sanitize(s.title)}</span>
+      ${running}
       <span class="item-meta">${fmtAge(s.createdAt)}</span>
       <span class="session-action rename-session" data-session-id="${s.id}" title="Rename">✎</span>
       <span class="session-action delete-session" data-session-id="${s.id}" title="Delete">✕</span>
@@ -80,6 +84,72 @@ export function setupSessionPickerHandlers(
       vscode.postMessage({ type: 'newSession' });
     }
   });
+}
+
+// ── Model menu (searchable) ──────────────────────────
+
+interface ModelRow {
+  group: string;
+  id: string;
+  label: string;
+  command: string;
+  pinned?: boolean;
+}
+
+function modelOptionHtml(item: ModelRow, active: boolean): string {
+  const cls = `model-option${active ? ' active' : ''}`;
+  return `<div class="${cls}" data-command="${DOMPurify.sanitize(item.command)}">`
+    + `${DOMPurify.sanitize(item.label)}<span class="model-id">${DOMPurify.sanitize(item.id)}</span></div>`;
+}
+
+/**
+ * Render the model dropdown list. Empty query → pinned/curated view
+ * (per group, with an "…and N more" hint). With a query → substring
+ * match over label + id across every group, capped at MAX_SHOWN rows.
+ */
+export function buildModelMenu(listEl: HTMLElement, state: WebviewState, query: string): void {
+  const q = query.trim().toLowerCase();
+  const groups = state.modelGroupsData;
+  const current = state.currentModel;
+  const isActive = (cmd: string) => cmd === current || cmd.endsWith(':' + current);
+  const MAX_SHOWN = 60;
+
+  const all: ModelRow[] = groups.flatMap(g =>
+    g.items.map(i => ({ group: g.group, id: i.id, label: i.label, command: i.command, pinned: i.pinned })));
+
+  let html = '';
+
+  if (!q) {
+    for (const g of groups) {
+      const pinned = g.items.filter(i => i.pinned);
+      if (pinned.length === 0) continue;
+      html += `<div class="model-group-label">${DOMPurify.sanitize(g.group)}</div>`;
+      html += pinned.map(i => modelOptionHtml({ group: g.group, ...i }, isActive(i.command))).join('');
+      const more = g.items.length - pinned.length;
+      if (more > 0) html += `<div class="model-menu-hint">…and ${more} more — type to search</div>`;
+    }
+    if (!html) html = `<div class="model-menu-hint">No model catalog loaded</div>`;
+  } else {
+    const matches = all.filter(i =>
+      i.label.toLowerCase().includes(q) || i.id.toLowerCase().includes(q));
+    const shown = matches.slice(0, MAX_SHOWN);
+    let lastGroup = '';
+    for (const i of shown) {
+      if (i.group !== lastGroup) {
+        html += `<div class="model-group-label">${DOMPurify.sanitize(i.group)}</div>`;
+        lastGroup = i.group;
+      }
+      html += modelOptionHtml(i, isActive(i.command));
+    }
+    if (matches.length > MAX_SHOWN) {
+      html += `<div class="model-menu-hint">+${matches.length - MAX_SHOWN} more — refine search</div>`;
+    }
+    if (!matches.length) {
+      html = `<div class="model-menu-hint">No models match “${DOMPurify.sanitize(query.trim())}”</div>`;
+    }
+  }
+
+  listEl.innerHTML = html;
 }
 
 // ── Skills picker ────────────────────────────────────

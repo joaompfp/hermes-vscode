@@ -14,7 +14,7 @@ import {
 } from './renderers';
 import {
   closeAllDropdowns, buildSessionPicker, setupSessionPickerHandlers,
-  buildSkillsMenu, setupSkillsHandlers, updateStatusBar,
+  buildSkillsMenu, setupSkillsHandlers, updateStatusBar, buildModelMenu,
 } from './menus';
 
 declare function acquireVsCodeApi(): { postMessage(msg: FromWebview): void };
@@ -45,6 +45,8 @@ const ctxBar           = document.getElementById('ctx-bar') as HTMLDivElement;
 const ctxBarFresh      = document.getElementById('ctx-bar-fresh') as HTMLDivElement;
 const modelBtnHeader   = document.getElementById('model-btn-header') as HTMLButtonElement;
 const modelMenu        = document.getElementById('model-menu') as HTMLDivElement;
+const modelSearch      = document.getElementById('model-search') as HTMLInputElement;
+const modelMenuList    = document.getElementById('model-menu-list') as HTMLDivElement;
 const overflowBtn      = document.getElementById('overflow-btn') as HTMLButtonElement;
 const overflowMenu     = document.getElementById('overflow-menu') as HTMLDivElement;
 const emptyState       = document.getElementById('empty-state') as HTMLDivElement;
@@ -53,11 +55,14 @@ const logoMark         = document.getElementById('logo-mark')!;
 const todoOverlay      = document.getElementById('todo-overlay')!;
 const skillsBtn        = document.getElementById('skills-btn') as HTMLButtonElement;
 const skillsMenu       = document.getElementById('skills-menu') as HTMLDivElement;
+const micBtn           = document.getElementById('mic-btn') as HTMLButtonElement;
+const micMeter         = document.getElementById('mic-meter') as HTMLDivElement;
+const micMeterFill     = document.getElementById('mic-meter-fill') as HTMLDivElement;
 const cmdArgPopover    = document.getElementById('cmd-arg-popover') as HTMLDivElement;
 const cmdArgInput      = document.getElementById('cmd-arg-input') as HTMLInputElement;
 const cmdArgLabel      = document.getElementById('cmd-arg-label') as HTMLElement;
 
-const dropdownEls = { modelMenu, sessionPicker, skillsMenu, overflowMenu, cmdArgPopover };
+const dropdownEls = { modelMenu, sessionPicker, skillsMenu, overflowMenu, cmdArgPopover, modelSearch };
 const statusEls = { statusVersionEl, modelBtnHeader, modelMenu, statusSessionEl, statusContextEl, ctxBarWrap, ctxBar, ctxBarFresh };
 const closeFn = () => closeAllDropdowns(dropdownEls);
 
@@ -112,7 +117,7 @@ function scheduleMarkdownRender(): void {
 function flushPending(): void {
   if (!S.pendingText) { S.flushScheduled = false; return; }
   if (!S.currentAgentEl) {
-    document.getElementById('turn-thinking')?.remove();
+    condenseActiveThinking();
     document.getElementById('waiting')?.remove();
     S.currentAgentEl = appendDiv(messagesEl, 'msg agent');
   }
@@ -126,6 +131,56 @@ function flushPending(): void {
 
 function scheduleFlush(): void {
   if (!S.flushScheduled) { S.flushScheduled = true; setTimeout(flushPending, 0); }
+}
+
+// ── Thinking condensation ─────────────────────────────
+// Live thinking streams into a single `.thinking-status` line. When the model
+// moves on to a tool call (or the final answer), the accumulated thought is
+// condensed into a collapsible block so the view reads as:
+//   💭 thinking → tool → 💭 thinking → tool → answer
+// rather than one uninterrupted wall of reasoning.
+function condenseActiveThinking(): void {
+  const el = S.thinkingStatusEl;
+  if (!el) return;
+  S.thinkingStatusEl = null;
+
+  const full = (el.textContent ?? '').trim();
+  if (!full) { el.remove(); return; }
+
+  const oneLine = full.replace(/\s+/g, ' ').trim();
+  const preview = oneLine.length > 160 ? oneLine.slice(0, 160) + '…' : oneLine;
+
+  const block = appendDiv(messagesEl, 'thinking-block');
+  const summary = appendDiv(block, 'thinking-summary');
+
+  const icon = document.createElement('span');
+  icon.className = 'thinking-icon';
+  icon.textContent = '💭';
+
+  const previewEl = document.createElement('span');
+  previewEl.className = 'thinking-preview';
+  previewEl.textContent = preview;
+
+  const toggle = document.createElement('span');
+  toggle.className = 'thinking-toggle';
+  toggle.textContent = 'show';
+
+  summary.append(icon, previewEl, toggle);
+
+  const fullEl = appendDiv(block, 'thinking-full');
+  fullEl.textContent = full;
+  fullEl.hidden = true;
+
+  summary.addEventListener('click', () => {
+    const willShow = fullEl.hidden;
+    fullEl.hidden = !willShow;
+    toggle.textContent = willShow ? 'hide' : 'show';
+    block.classList.toggle('expanded', willShow);
+    autoScroll();
+  });
+
+  el.replaceWith(block);
+  autoScroll();
 }
 
 // ── Slash command detection ─────────────────────────
@@ -196,11 +251,35 @@ setupSessionPickerHandlers(sessionPicker, vscode, S, closeFn);
 // Model switcher
 modelBtnHeader.addEventListener('click', (e) => {
   e.stopPropagation(); const open = modelMenu.style.display !== 'none';
-  closeFn(); if (!open) modelMenu.style.display = 'block';
+  closeFn(); if (!open) {
+    buildModelMenu(modelMenuList, S, '');
+    modelMenu.style.display = 'block';
+    setTimeout(() => modelSearch.focus(), 0);
+  }
+});
+modelSearch.addEventListener('input', () => buildModelMenu(modelMenuList, S, modelSearch.value));
+modelSearch.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { e.preventDefault(); closeFn(); return; }
+  const opts = Array.from(modelMenuList.querySelectorAll<HTMLElement>('.model-option'));
+  if (opts.length === 0) return;
+  let idx = opts.findIndex((o) => o.classList.contains('highlight'));
+  if (e.key === 'ArrowDown') {
+    e.preventDefault(); idx = Math.min(opts.length - 1, idx + 1);
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault(); idx = Math.max(0, idx - 1);
+  } else if (e.key === 'Enter') {
+    e.preventDefault(); opts[Math.max(0, idx)].click();
+    return;
+  } else {
+    return;
+  }
+  opts.forEach((o) => o.classList.remove('highlight'));
+  opts[idx].classList.add('highlight');
+  opts[idx].scrollIntoView({ block: 'nearest' });
 });
 modelMenu.addEventListener('click', (e) => {
   const opt = (e.target as HTMLElement).closest<HTMLElement>('.model-option');
-  if (!opt?.dataset.command) return;
+  if (!opt?.dataset.command) { e.stopPropagation(); return; } // search box & padding — keep menu open
   closeFn(); vscode.postMessage({ type: 'switchModel', model: opt.dataset.command });
 });
 
@@ -353,6 +432,32 @@ inputEl.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
 });
 
+// ── Voice input (mic) ────────────────────────────────
+// The webview CANNOT capture audio: VS Code webviews are sandboxed iframes
+// without `allow="microphone"` in their permissions policy, so getUserMedia
+// always fails with NotAllowedError (microsoft/vscode#113916). The mic button
+// only signals start/stop; the extension host records via arecord/pw-record.
+function setMicState(mode: 'idle' | 'recording' | 'transcribing'): void {
+  S.micRecording = mode === 'recording';
+  S.micTranscribing = mode === 'transcribing';
+  micBtn.classList.toggle('recording', mode === 'recording');
+  micBtn.classList.toggle('transcribing', mode === 'transcribing');
+  micMeter.style.display = mode === 'recording' ? 'block' : 'none';
+  micMeterFill.style.width = '0%';
+  const icon = micBtn.querySelector('.btn-icon');
+  if (icon) icon.textContent = mode === 'recording' ? '■' : mode === 'transcribing' ? '⋯' : '🎙';
+  micBtn.title = mode === 'recording' ? 'Stop recording'
+    : mode === 'transcribing' ? 'Transcribing…'
+    : 'Voice input — record, transcribe, send';
+}
+
+micBtn.addEventListener('click', () => {
+  // Pure toggle — the extension host owns the recording state and echoes it
+  // back via 'recording' / 'transcribing' messages. No local state, so the
+  // button can never drift out of phase with the actual recorder.
+  vscode.postMessage({ type: 'micToggle' } as any);
+});
+
 // Close dropdowns on outside click
 document.addEventListener('click', closeFn);
 
@@ -376,7 +481,8 @@ window.addEventListener('message', (e: MessageEvent) => {
         S.thinkingStatusEl = appendDiv(messagesEl, 'status-line thinking-status');
         S.thinkingStatusEl.id = 'turn-thinking';
       }
-      S.thinkingStatusEl.textContent = msg.text ?? '';
+      S.thinkingStatusEl.textContent += msg.text ?? '';
+      autoScroll();
       break;
 
     case 'toolCall': {
@@ -396,6 +502,7 @@ window.addEventListener('message', (e: MessageEvent) => {
       if (S.pendingText) flushPending();
       if (S.currentAgentEl && S.currentAgentText) renderMarkdown(S.currentAgentEl, S.currentAgentText);
       S.currentAgentEl = null; S.currentAgentText = '';
+      condenseActiveThinking();
       document.getElementById('waiting')?.remove();
       const isDone = msg.toolStatus === 'done' || msg.toolStatus === 'completed';
       const isError = msg.toolStatus === 'error';
@@ -422,10 +529,50 @@ window.addEventListener('message', (e: MessageEvent) => {
       break;
     }
 
+    case 'recording':
+      // Host confirmed the recorder is running.
+      setMicState('recording');
+      break;
+
+    case 'micLevel': {
+      // Live peak level from the extension host's recorder (0..1), mapped
+      // LOGARITHMICALLY: a linear scale made normal speech (-30 dBFS) sit
+      // at ~3% width — invisible — while keyboard thumps pegged it. Map
+      // -60..-6 dBFS onto 0..100% so voice is plainly visible.
+      const level = Math.max(msg.level ?? 0, 0.0005);
+      const dbfs = 20 * Math.log10(level);            // -66 … 0
+      const pct = Math.max(0, Math.min(100, Math.round(((dbfs + 60) / 54) * 100)));
+      micMeterFill.style.width = `${pct}%`;
+      micMeterFill.classList.toggle('loud', pct > 85);
+      break;
+    }
+
+    case 'transcribing':
+      // Host confirmed stop — wrapping + transcribing now.
+      setMicState('transcribing');
+      break;
+
+    case 'transcription': {
+      setMicState('idle');
+      const transcript = (msg.text ?? '').trim();
+      if (!transcript) break;
+      // Append to anything already typed, then straight to the model.
+      inputEl.value = inputEl.value ? `${inputEl.value} ${transcript}` : transcript;
+      requestAnimationFrame(syncComposerHeight);
+      send();
+      break;
+    }
+
+    case 'transcriptionError':
+      setMicState('idle');
+      appendMessage(messagesEl, 'error', `🎙 transcription failed: ${msg.text}`);
+      break;
+
     case 'done':
       if (S.pendingText) flushPending();
       if (S.markdownDebounceTimer) { clearTimeout(S.markdownDebounceTimer); S.markdownDebounceTimer = null; }
       document.getElementById('waiting')?.remove();
+      condenseActiveThinking();
       document.getElementById('turn-thinking')?.remove();
       if (S.currentAgentEl && S.currentAgentText) {
         // If this turn was a slash command, restyle the bubble as a centered
@@ -458,6 +605,7 @@ window.addEventListener('message', (e: MessageEvent) => {
       if (S.pendingText) flushPending();
       if (S.markdownDebounceTimer) { clearTimeout(S.markdownDebounceTimer); S.markdownDebounceTimer = null; }
       document.getElementById('waiting')?.remove();
+      condenseActiveThinking();
       document.getElementById('turn-thinking')?.remove();
       appendMessage(messagesEl, 'error', `Error: ${msg.text}`);
       S.currentAgentEl = null; S.currentAgentText = ''; S.thinkingStatusEl = null;
@@ -469,11 +617,23 @@ window.addEventListener('message', (e: MessageEvent) => {
       else if (msg.status === 'disconnected') {
         appendMessage(messagesEl, 'error', 'Hermes disconnected');
         setBusy(false);
+      } else if (msg.status) {
+        // Arbitrary status notes (e.g. background session finished, or a
+        // transcript that was routed to its originating session — reset the
+        // mic icon here too, since no 'transcription' message follows).
+        appendMessage(messagesEl, 'tool', msg.status);
+        if (S.micTranscribing) setMicState('idle');
       }
       break;
 
     case 'clear':
       messagesEl.innerHTML = '';
+      inputEl.value = '';
+      inputEl.style.height = '';
+      // Session switch — reset transient composer state (mic icon, meter).
+      // A recording still running host-side keeps going; its transcript is
+      // routed to the session it started in regardless of what's on screen.
+      setMicState('idle');
       S.pendingQueuedTexts = []; S.prevQueueCount = 0; S.knownContextSize = 0; S.flushScheduled = false;
       ctxBarWrap.style.display = 'none';
       S.currentAgentEl = null; S.currentAgentText = ''; S.thinkingStatusEl = null; S.pendingText = '';
@@ -520,12 +680,17 @@ window.addEventListener('message', (e: MessageEvent) => {
 
     case 'sessionList':
       if (msg.sessions && msg.activeSessionId !== undefined) {
+        S.busySessionIds = new Set(msg.busy ?? []);
         buildSessionPicker(sessionPicker, msg.sessions, msg.activeSessionId, statusSessionEl, S);
       }
       break;
 
     case 'loadHistory':
       loadHistory(messagesEl, msg.history ?? [], msg.switched ?? false);
+      break;
+
+    case 'modelCatalog':
+      if (msg.modelGroups) S.modelGroupsData = msg.modelGroups;
       break;
   }
 });
